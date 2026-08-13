@@ -138,6 +138,23 @@ InnoDB 重启时自动执行 crash recovery，分两个阶段：
 3. Commit 阶段：写 redo log，标记为 commit 状态
 ```
 
+**为什么 prepare 已经写过 redo，commit 还要再写一次？** 两次写的不是同一份东西：
+
+| | Prepare 阶段的 redo | Commit 阶段的 redo |
+|---|---|---|
+| **内容** | 整个事务所有数据页的物理修改（几 KB ~ 几 MB），此外把 undo log header 的状态改为 `TRX_UNDO_PREPARED`，并把 XID 记进去 | 一条状态变更记录，几十字节，不含任何数据 |
+| **是否 fsync** | 必须刷盘 | 不刷盘 |
+
+Commit 阶段做的事是 `trx_write_serialisation_history`：把 undo log header 的状态从 PREPARED 改成 finish（undo 段进入 cached 或待释放），写入 trx_no，挂进 purge 队列。这是对 **undo 页**的修改，而 WAL 规则要求任何页改动都得先落 redo，所以**被动**产生了一条 redo record——不是"重复写数据"，而是"改了个状态位，顺带留了条 redo"。
+
+注意所谓"标记为 commit 状态"，这个状态实际存在 undo log header 里，redo 中并没有一个独立的 commit 类型记录。
+
+这条 redo 之所以不用 fsync：真正的 commit point 是 **binlog 的 fsync**，commit 标记丢了完全无害，恢复时能从 binlog 重新推导出结论。
+
+那这个标记的价值是什么？**省恢复开销**——有它，恢复时扫到已提交的事务直接跳过；没它，每个 prepared 事务都要拿 XID 去 binlog 里翻一遍才能定性。
+
+> 由此可纠正一个常见的数错：开"双 1"时一个事务是 **2 次 fsync**（prepare 的 redo + binlog），不是 3 次，commit 阶段不刷盘。
+
 崩溃恢复时的判定规则：
 
 - redo 处于 **commit** → 事务完整，提交。
