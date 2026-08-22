@@ -1,6 +1,6 @@
 # InnoDB 事务
 
-> 梳理 InnoDB 的事务实现：ACID 与四个底层机制的对应、事务边界（autocommit / 隐式事务 / 显式 `BEGIN`）、只读事务优化、Undo Log 版本链与 MVCC 的可见性判断、四种隔离级别与读异常、快照读与当前读的加锁差异、元数据锁，以及事务能否跨库（同实例跨 schema、XA、柔性事务）。redo 的物理结构与两阶段提交见《[Redo Log 机制](./RedoLog机制.md)》，隐藏字段的字节布局与 purge 流程见《[InnoDB 存储结构与索引](./InnoDB存储结构与索引.md)》。整理自 [MySQL 8.0 Reference Manual - InnoDB Locking and Transaction Model](https://dev.mysql.com/doc/refman/8.0/en/innodb-locking-transaction-model.html)。
+> 梳理 InnoDB 的事务实现：ACID 与四个底层机制的对应、事务边界（autocommit / 隐式事务 / 显式 `BEGIN`）、只读事务优化、Undo Log 版本链与 MVCC 的可见性判断、四种隔离级别与读异常（含生产上降 RC 的取舍与补偿手段）、快照读与当前读的加锁差异、S/X 锁与 next-key lock 的加锁规则、元数据锁，以及事务能否跨库（同实例跨 schema、XA、柔性事务）。redo 的物理结构与两阶段提交见《[Redo Log 机制](./RedoLog机制.md)》，隐藏字段的字节布局与 purge 流程见《[InnoDB 存储结构与索引](./InnoDB存储结构与索引.md)》。整理自 [MySQL 8.0 Reference Manual - InnoDB Locking and Transaction Model](https://dev.mysql.com/doc/refman/8.0/en/innodb-locking-transaction-model.html)。
 
 ## 目录
 
@@ -23,8 +23,18 @@
     - [5.2 可见性算法](#52-可见性算法)
     - [5.3 RR 与 RC 的唯一区别](#53-rr-与-rc-的唯一区别)
   - [六、隔离级别与读异常](#六隔离级别与读异常)
+    - [6.1 三种读异常与隔离级别对照](#61-三种读异常与隔离级别对照)
+    - [6.2 为什么 MySQL 默认 RR，生产上却常降 RC](#62-为什么-mysql-默认-rr生产上却常降-rc)
+    - [6.3 降到 RC 后，一致性靠什么补](#63-降到-rc-后一致性靠什么补)
   - [七、快照读与当前读](#七快照读与当前读)
   - [八、行锁、间隙锁与 next-key lock](#八行锁间隙锁与-next-key-lock)
+    - [8.1 S 锁与 X 锁](#81-s-锁与-x-锁)
+    - [8.2 三种锁形态](#82-三种锁形态)
+    - [8.3 加锁规则：两原则、两优化、一个 bug](#83-加锁规则两原则两优化一个-bug)
+    - [8.4 间隙锁的性质：为什么它和"一串行锁"不是一回事](#84-间隙锁的性质为什么它和一串行锁不是一回事)
+    - [8.5 FOR SHARE 与 FOR UPDATE](#85-for-share-与-for-update)
+    - [8.6 gap lock 到底解决了什么](#86-gap-lock-到底解决了什么)
+    - [8.7 锁的观测与死锁排查](#87-锁的观测与死锁排查)
   - [九、元数据锁（MDL）](#九元数据锁mdl)
   - [十、事务能跨库吗](#十事务能跨库吗)
     - [10.1 同实例、不同 schema：原生原子](#101-同实例不同-schema原生原子)
@@ -245,6 +255,8 @@ autocommit 下"一条语句 = 一个事务"，RR 和 RC 的行为看不出区别
 
 ## 六、隔离级别与读异常
 
+### 6.1 三种读异常与隔离级别对照
+
 三种读异常：
 
 - **脏读**：读到别的事务**未提交**的修改。
@@ -280,7 +292,91 @@ SELECT * FROM t WHERE id = 5;        -- 这行突然可见了 —— 幻读
 
 > SERIALIZABLE 的隐式加锁只在 `autocommit = 0` 时生效。`autocommit = 1` 下的单条 `SELECT` 自成一个只读事务，不加锁也能满足串行化语义，走的还是[只读事务优化](#三只读事务优化)那条路径。
 
-> **为什么 MySQL 默认 RR**：多数数据库（PostgreSQL、Oracle、SQL Server）默认 RC，MySQL 是少数派。历史原因是早期 binlog 只有 STATEMENT 格式，RC 下间隙锁不足，语句在从库重放可能得到不同结果，造成主从不一致。ROW 格式普及后这个约束消失了，但默认值保留了下来。互联网业务常主动改成 RC——间隙锁少、锁范围小、并发更好，且能避开上面那类混用异常。
+### 6.2 为什么 MySQL 默认 RR，生产上却常降 RC
+
+多数数据库（PostgreSQL、Oracle、SQL Server）默认 RC，MySQL 是少数派。历史原因是早期 binlog 只有 STATEMENT 格式，必须靠 RR + 间隙锁才能保证主从一致，详见 [§8.6](#86-gap-lock-到底解决了什么)。ROW 格式普及后这个约束消失了，但默认值保留了下来。
+
+互联网业务常主动降到 RC，收益有三块：
+
+- **间隙锁基本消失**，锁范围小、死锁率显著下降。
+- **不匹配的行锁语句结束就释放**（RR 下要等事务提交）。
+- **semi-consistent read**：`UPDATE` 撞到被别人锁住的行时，InnoDB 会去读该行最新已提交版本判断是否匹配 `WHERE`，不匹配就直接跳过，不加锁也不等待。RR 下没有这个优化，会老老实实排队。
+
+代价就是 §6.1 表格里那两栏——不可重复读和幻读都放开了。
+
+**硬性前提：`binlog_format` 必须是 ROW。** RC + STATEMENT 是禁止组合，MySQL 直接报错：
+
+```
+ERROR 1665 (HY000): Cannot execute statement: impossible to write to binary log
+since BINLOG_FORMAT = STATEMENT and at least one table uses a storage engine
+limited by row-based logging.
+```
+
+```ini
+transaction_isolation = READ-COMMITTED
+binlog_format = ROW
+```
+
+### 6.3 降到 RC 后，一致性靠什么补
+
+RC 不"保证"不可重复读和幻读不发生，前提是**接受**它们，然后在应用层把真正需要一致性的地方显式兜住。四件工具：
+
+**① 把逻辑压进单条 SQL。** 绝大多数"读—改—写"根本不需要跨语句一致：
+
+```sql
+-- 不要：基于陈旧值算
+SELECT stock FROM item WHERE id = 1;      -- 读到 5
+UPDATE item SET stock = 4 WHERE id = 1;
+
+-- 要：计算和条件都交给数据库
+UPDATE item SET stock = stock - 1 WHERE id = 1 AND stock >= 1;
+-- 检查 affected_rows，0 就是库存不足
+```
+
+`UPDATE` / `DELETE` 是当前读，读的是最新版本，天然不受隔离级别影响。这一条能覆盖大部分场景。
+
+**② 需要跨语句一致读 → 显式加锁。** RC 下 `FOR UPDATE` 的行锁一样持有到提交，重复读就有了：
+
+```sql
+BEGIN;
+SELECT balance FROM acct WHERE id = 1 FOR UPDATE;
+-- 业务判断，期间该行值不会变
+UPDATE acct SET balance = ... WHERE id = 1;
+COMMIT;
+```
+
+**③ 乐观锁。** 高并发下比 `FOR UPDATE` 更常用，不占锁：
+
+```sql
+UPDATE acct SET balance = 70, version = version + 1
+WHERE id = 1 AND version = 3;
+-- affected_rows = 0 → 被别人改过，重试
+```
+
+**④ 防"范围内不许插入" → 唯一索引。** 这是 RC 下最需要改思路的地方。没有间隙锁兜底，就别靠"先查再插"：
+
+```sql
+-- 不可靠：查完到插入之间别人能插进来
+SELECT COUNT(*) FROM booking WHERE room = 1 AND date = '2026-08-20';
+INSERT INTO booking ...
+
+-- 可靠：让唯一约束去挡
+ALTER TABLE booking ADD UNIQUE KEY uk_room_date (room, date);
+INSERT INTO booking ...   -- 冲突报 1062，捕获处理；或用 ON DUPLICATE KEY UPDATE
+```
+
+唯一键检查在 RC 下依然加间隙锁，所以这条路有保障。**能建唯一索引就建**，比任何隔离级别都可靠。复杂的范围约束（"这个时段不能有重叠预约"这种建不了唯一键的）才需要上应用层锁或分布式锁。
+
+**兜底：隔离级别可以按事务设。** 全局 RC，个别真需要一致性快照的事务单独升 RR：
+
+```sql
+SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;  -- 不带 SESSION/GLOBAL，只影响下一个事务
+BEGIN;
+-- 对账 / 报表 / 多表关联导出
+COMMIT;                                            -- 用完自动回到 RC
+```
+
+> 一个坑：`START TRANSACTION WITH CONSISTENT SNAPSHOT` 在 RC 下会被**静默忽略**（只发一个 warning），它只对 RR 有效。RC 环境下想拿一致性快照，必须先按上面这样显式切到 RR。
 
 ## 七、快照读与当前读
 
@@ -318,6 +414,58 @@ InnoDB 的行锁**加在索引上**，不是加在数据行上。这条决定了
 - 走**普通索引**：锁住所有命中记录，RR 下还锁前后间隙。
 - **没有索引可用**：退化成扫全表，**给扫过的每一行都加锁**——效果接近锁表。这是"没索引的 UPDATE 把表锁死"的真正原因，不是 InnoDB 升级成了表锁。
 
+讨论锁的时候有两个正交的维度，混在一起就说不清了：
+
+- **锁什么范围**：Record Lock / Gap Lock / Next-Key Lock，见 §8.2。
+- **以什么模式锁**：S（共享）/ X（排他），见 §8.1。
+
+所以"锁了哪几行"这种说法是不精确的，得说"**哪个索引上、以什么模式、锁了哪些区间**"。
+
+### 8.1 S 锁与 X 锁
+
+S = shared lock（共享锁/读锁），X = exclusive lock（排他锁/写锁），这是 InnoDB 所有锁的两个基础模式。行级兼容性：
+
+| | 请求 S | 请求 X |
+|---|---|---|
+| 已持有 S | ✅ 兼容 | ❌ 等待 |
+| 已持有 X | ❌ 等待 | ❌ 等待 |
+
+**读读共享，读写互斥，写写互斥。** 持有 S 能读、别人也能同时读但谁都不能改；持有 X 能读能改、别人什么都不能做。
+
+**还有一层：表级意向锁 IS / IX。** InnoDB 是多粒度锁，加行锁前会自动在表上加一个意向锁——要加行级 S 就先加表级 **IS**，要加行级 X 就先加表级 **IX**：
+
+| | IS | IX | S | X |
+|---|---|---|---|---|
+| **IS** | ✅ | ✅ | ✅ | ❌ |
+| **IX** | ✅ | ✅ | ❌ | ❌ |
+| **S** | ✅ | ❌ | ✅ | ❌ |
+| **X** | ❌ | ❌ | ❌ | ❌ |
+
+关键是 **IX 与 IX 兼容**，所以正常并发 DML 之间表级这层从不阻塞，冲突判断全落到行级。它存在的意义是性能：想加表级 X 锁时，不用遍历全表每一行检查行锁，只看表上有没有 IS/IX 就够了，O(1) 而不是 O(n)。表级 S/X 一般来自 `LOCK TABLES ... READ/WRITE` 和部分 DDL。
+
+各语句对应什么锁：
+
+```sql
+-- 无锁：RR/RC 下走 MVCC 快照读
+SELECT * FROM t WHERE id = 5;
+
+-- IS + 行级 S next-key
+SELECT * FROM t WHERE id = 5 FOR SHARE;
+
+-- IX + 行级 X next-key
+SELECT * FROM t WHERE id = 5 FOR UPDATE;
+UPDATE / DELETE ...
+
+-- IX + 新行 X record lock + 目标间隙的插入意向锁
+INSERT INTO t VALUES (7,7,7);
+```
+
+`INSERT` 有个坑值得单独记：**撞唯一键时会对已存在的那行加 S 锁**（RR 下是 S next-key）。这是 `INSERT ... ON DUPLICATE KEY UPDATE`、`INSERT IGNORE`、`REPLACE` 并发死锁的主要来源——先拿 S，冲突处理时又要升级成 X，正是下面 §8.5 那个升级死锁模式。
+
+> 另有一套与 InnoDB 行锁完全独立的表级锁：server 层的元数据锁 MDL，见[§九](#九元数据锁mdl)。
+
+### 8.2 三种锁形态
+
 RR 下的三种行锁形态：
 
 | 锁类型 | 锁什么 | 作用 |
@@ -332,12 +480,188 @@ RR 下的三种行锁形态：
                 ↑ next-key lock 的粒度：左开右闭
 ```
 
-例如 `SELECT * FROM t WHERE id = 8 FOR UPDATE`（`id` 无此值）会锁住 `(5, 10)` 这个间隙，此时别的事务插入 6、7、9 都会被阻塞——这就是 RR 防幻读的手段。
+最后一条记录到正无穷之间的间隙，由一条叫 **`supremum`** 的伪记录封口，`data_locks` 里显示为 `supremum pseudo-record`。所以 `WHERE id > 15` 会锁到 `(15, +∞)`。
 
 补充两点：
 
 - **Insert Intention Lock（插入意向锁）**：`INSERT` 前先在目标间隙上申请，它与 Gap Lock 冲突（所以被间隙锁挡住），但**插入意向锁之间不冲突**——同一间隙的不同位置可以并发插入。
-- **RC 下基本没有间隙锁**，只保留唯一键冲突检查和外键约束检查所必需的部分。锁范围小、并发好，代价是当前读会有幻读。
+- **RC 下基本没有间隙锁**，只保留唯一键冲突检查和外键约束检查所必需的部分。锁范围小、并发好，代价见 [§6.3](#63-降到-rc-后一致性靠什么补)。
+
+### 8.3 加锁规则：两原则、两优化、一个 bug
+
+丁奇总结的这套规则**只在 RR 下成立**：
+
+1. **原则 1**：加锁的基本单位是 next-key lock，**前开后闭**。
+2. **原则 2**：只有查找过程中**访问到**的对象才加锁。
+3. **优化 1**：**唯一索引上的等值查询**，若命中记录，next-key lock 退化成 **record lock**（间隙不锁）。
+4. **优化 2**：索引上的等值查询，**向右遍历时最后一个值不满足**等值条件，next-key lock 退化成 **gap lock**（记录本身不锁）。
+5. **一个 bug**：**唯一索引上的范围查询**会一直访问到第一个不满足条件的值为止，多锁一个区间。
+
+对着一张具体的表看。`id` 是主键，`c` 上有普通索引：
+
+```sql
+CREATE TABLE t (
+  id INT PRIMARY KEY,
+  c  INT,
+  d  INT,
+  KEY c(c)
+) ENGINE=InnoDB;
+
+INSERT INTO t VALUES (0,0,0),(5,5,5),(10,10,10),(15,15,15),(20,20,20),(25,25,25);
+```
+
+```sql
+-- ① 唯一索引等值命中 → 优化 1，只锁 id=5 这一行
+SELECT * FROM t WHERE id = 5 FOR UPDATE;
+
+-- ② 唯一索引等值未命中：访问到 (5,10]，但 10 不满足 → 优化 2 退化为间隙锁 (5,10)
+SELECT * FROM t WHERE id = 7 FOR UPDATE;
+--    插入 id=8 阻塞；UPDATE id=10 不阻塞（10 本身没被锁）
+
+-- ③ 普通索引等值：访问 c=5 加 (0,5]，右移到 c=10 不满足 → 退化为 (5,10)
+--    最终在索引 c 上锁住 (0,10)，主键上不加锁
+SELECT id FROM t WHERE c = 5 FOR SHARE;
+--    UPDATE t SET d=1 WHERE id=5 不阻塞（走主键，没碰 c 索引）
+
+-- ④ 唯一索引范围：先等值定位 id=10 → record lock；再范围右移 → next-key (10,15]
+SELECT * FROM t WHERE id >= 10 AND id < 11 FOR UPDATE;
+
+-- ⑤ 普通索引范围：不适用优化 1，(5,10] 和 (10,15] 都是完整 next-key lock
+SELECT * FROM t WHERE c >= 10 AND c < 11 FOR UPDATE;
+
+-- ⑥ 那个 bug：本该锁到 15 就够，实际多锁一个 (15,20]
+SELECT * FROM t WHERE id > 10 AND id <= 15 FOR UPDATE;
+```
+
+**间隙由当前实际存在的索引记录切分**，与值是否连续无关。如果上表 `id` 是 1~25 稠密自增，切出的是 `(-∞,1] (1,2] … (24,25] (25,+supremum]` 共 26 个区间，规则完全一样——只不过 `(5,6)` 对 INT 列是空集，塞不进任何值，于是等值查询必然命中（优化 1 生效，间隙锁根本不出现），范围查询的 gap 部分也拦不住任何插入。稠密整数主键上的间隙锁基本是免费的。
+
+但有三处例外仍会咬人：
+
+- **尾部 `(25, +supremum]`** 是唯一非空的间隙，而新的自增插入全落在这。`SELECT * FROM t WHERE id > 20 FOR UPDATE` 会**阻塞所有新插入**，稠密表上最容易踩的就是它。
+- **删除会重新打开间隙**。`DELETE` 掉 `id=10` 并提交后，`WHERE id = 10 FOR UPDATE` 变成未命中，走优化 2 退化为 `(9,11)` 的间隙锁。线上表有软删或清理任务就不是真稠密了。
+- **非整数类型没有"稠密"这回事**。`DECIMAL` / `VARCHAR` / `DATETIME(6)` 相邻两值之间永远有无穷多个可插入值。
+
+真正的间隙锁麻烦几乎都在**二级索引**上——主键再稠密，`KEY c(c)` 上的 c 值通常重复且离散，例 ③ 那种查询照样锁出一大片。
+
+### 8.4 间隙锁的性质：为什么它和"一串行锁"不是一回事
+
+区别不在锁住多大范围，而在**冲突规则**和**保护对象**：
+
+| | 与 record lock | 与 gap lock | 与插入意向锁 |
+|---|---|---|---|
+| **record lock** | 冲突 | 不冲突 | 不冲突※ |
+| **gap lock** | 不冲突 | **不冲突** | **冲突** |
+
+※ 插入新行不需要抢已存在行的 record lock，除非撞了唯一键（见 §8.1）。
+
+- **record lock 互斥**，它保护"这行现有数据不被改/删"。两个事务不可能同时 X 锁同一行。
+- **gap lock 不互斥**，它唯一的作用是**禁止往区间里插入**。两个事务可以同时持有 `(5,10)` 的间隙锁，谁都不用等。
+
+有个反直觉的点：**gap lock 的 S 与 X 没有区别**。官方文档称它是 "purely inhibitive"（纯抑制性），`S,GAP` 与 `X,GAP` 效果完全一样，都只拦插入。而 record lock 的 S/X 是严格区分的。
+
+死锁形态因此完全不同。间隙锁的经典死锁是：A、B 各自拿到同一个间隙锁（不冲突，都成功），然后各自要往里插入，插入意向锁被对方的间隙锁挡住 → 互相等。这个模式在纯 record lock 下不存在。
+
+另外**没法主动要求"只加 record lock"**。RR 下范围扫描 InnoDB 一律给 next-key，不可配。真想要"一串行锁"，只有降到 RC（见 [§6.2](#62-为什么-mysql-默认-rr生产上却常降-rc)）。
+
+### 8.5 FOR SHARE 与 FOR UPDATE
+
+`FOR SHARE`（8.0.1 起的写法，等价于旧的 `LOCK IN SHARE MODE`）加的是 **S 型 next-key lock**，结构与 `FOR UPDATE` 完全一样，加锁规则（§8.3）也一样，只是模式从 X 换成 S。
+
+差异全在 record 部分：多个事务可以同时 `FOR SHARE` 同一行。而 **gap 部分没有 S/X 之分**，所以在防插入这件事上两者能力**相同**，`FOR SHARE` 并不"更轻"——这点常被误解。
+
+**最容易踩的坑是锁升级死锁**：
+
+```sql
+-- 事务 A                              -- 事务 B
+BEGIN;
+SELECT * FROM t WHERE id=1 FOR SHARE;
+                                       BEGIN;
+                                       SELECT * FROM t WHERE id=1 FOR SHARE;  -- 成功，S 兼容
+UPDATE t SET d=d+1 WHERE id=1;         -- 等 B 的 S
+                                       UPDATE t SET d=d+1 WHERE id=1;         -- 等 A 的 S → 死锁
+```
+
+"先 `FOR SHARE` 查一下，再 `UPDATE`"在并发下必死锁。**打算改就直接 `FOR UPDATE`**，别走 S→X 升级。
+
+**覆盖索引下有个不对称**：
+
+```sql
+-- 覆盖索引（只取 id），FOR SHARE 只锁索引 c，不回表锁主键
+SELECT id FROM t WHERE c = 5 FOR SHARE;
+--    UPDATE t SET d=1 WHERE id=5 不阻塞
+
+-- 同样覆盖索引，FOR UPDATE 会顺带给主键 id=5 加行锁
+SELECT id FROM t WHERE c = 5 FOR UPDATE;
+--    UPDATE t SET d=1 WHERE id=5 阻塞
+```
+
+因为 InnoDB 知道 `FOR UPDATE` 意味着接下来要改数据，主键行必须锁上；`FOR SHARE` 没这个语义，覆盖索引下就不回表。不是覆盖索引时（`SELECT *`）两者都会锁主键行，没有区别。
+
+两者都支持 `NOWAIT` / `SKIP LOCKED`（8.0.1+）：
+
+```sql
+SELECT * FROM t WHERE id=1 FOR UPDATE NOWAIT;      -- 拿不到锁立刻报 3572，不等待
+SELECT * FROM t WHERE c=5 FOR UPDATE SKIP LOCKED;  -- 跳过被锁行，常用于队列取任务
+```
+
+`SKIP LOCKED` 返回的结果集不一致，别用在需要精确性的地方。
+
+**`FOR SHARE` 的适用面其实很窄**，主要是外键式的一致性校验——要确认父记录存在且在本事务结束前不被删改，但自己不改它（InnoDB 做外键检查时加的就是 S 锁）：
+
+```sql
+SELECT status FROM account WHERE id = 100 FOR SHARE;
+INSERT INTO orders (account_id, ...) VALUES (100, ...);
+```
+
+其他场景基本没必要：只读用快照读（零锁），要改就 `FOR UPDATE`。
+
+### 8.6 gap lock 到底解决了什么
+
+防幻读的是 **gap lock 那部分**，next-key lock 只是"record + gap"的打包单位。而 gap lock 的用途也不止防幻读。
+
+**为什么行锁不够**：行锁只能锁住**已存在的行**，而"插入一条新记录"改的是记录之间的**间隙**。要拦住它，就得有能锁住"还不存在的行"的东西。
+
+**更硬的历史动机是 binlog 一致性。** 假设没有间隙锁，`d` 列无索引：
+
+```sql
+-- A: BEGIN; SELECT * FROM t WHERE d=5 FOR UPDATE;   -- 只锁住 id=5 这一行
+-- B: UPDATE t SET d=5 WHERE id=0;  COMMIT;          -- (0,0,0) → (0,0,5)
+-- C: INSERT INTO t VALUES (1,1,5); COMMIT;
+-- A: UPDATE t SET d=100 WHERE d=5;  COMMIT;
+```
+
+主库最终只有 `id=5` 变成 `d=100`。但 binlog 按提交顺序记录，A 的语句排在最后，备库回放 `UPDATE t SET d=100 WHERE d=5` 时 `id=0`、`id=1` 已经在那了，**三行全被改成 100** → 主备不一致。这就是 MySQL 默认 RR 的由来（[§6.2](#62-为什么-mysql-默认-rr生产上却常降-rc)）。
+
+**还有两个跟幻读无关的用途**，这也是 RC 下间隙锁不会完全消失的原因：**唯一键冲突检查**（插入前确认没有重复值）和**外键约束检查**。`SERIALIZABLE` 也是靠这套机制——把普通 `SELECT` 隐式变成 `FOR SHARE`。
+
+**它没解决什么**：RR + next-key lock ≠ serializable。最典型的漏网之鱼是快照读下的丢失更新，见[§七](#七快照读与当前读)结尾——InnoDB 不做 first-committer-wins 检测（PostgreSQL 的 RR 会直接报错回滚），这里会静默丢更新，得靠应用侧的三种写法自己防。
+
+### 8.7 锁的观测与死锁排查
+
+`performance_schema.data_locks`（8.0）能直接看到锁的形态。以 §8.3 那张表为例：
+
+```sql
+BEGIN;
+SELECT * FROM t WHERE id >= 5 AND id < 11 FOR UPDATE;
+
+SELECT INDEX_NAME, LOCK_TYPE, LOCK_MODE, LOCK_DATA
+FROM performance_schema.data_locks WHERE OBJECT_NAME = 't';
+```
+
+```
+PRIMARY  RECORD  X,REC_NOT_GAP  5     ← 等值定位命中，优化 1，纯行锁
+PRIMARY  RECORD  X              10    ← next-key (5,10]
+PRIMARY  RECORD  X              15    ← next-key (10,15]，15 不满足条件但照样被锁
+```
+
+三种 `LOCK_MODE` 分别对应：`X` = next-key（行 + 前面的间隙）、`X,REC_NOT_GAP` = 纯行锁、`X,GAP` = 纯间隙锁。**它们在视图里分得清，说明确实是不同的锁对象**（§8.4）。
+
+```sql
+-- 谁在等谁
+SELECT * FROM performance_schema.data_lock_waits;
+```
+
+> 5.7 及以前对应的是 `information_schema.innodb_locks` / `innodb_lock_waits`，8.0 已废弃。
 
 > 死锁多数来自**多个事务以不同顺序加锁**。InnoDB 有死锁检测（`innodb_deadlock_detect`，默认开），发现环就回滚代价小的那个事务，报 `ERROR 1213`。业务侧的对策是统一加锁顺序 + 让事务尽量短。`SHOW ENGINE INNODB STATUS` 的 `LATEST DETECTED DEADLOCK` 段能看到最近一次死锁的双方持锁与等锁情况。
 
