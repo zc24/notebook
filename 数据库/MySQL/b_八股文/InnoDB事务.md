@@ -16,17 +16,20 @@
     - [3.1 单条 SELECT 省掉了什么](#31-单条-select-省掉了什么)
     - [3.2 什么情况下退化成读写事务](#32-什么情况下退化成读写事务)
   - [四、Undo Log 与版本链](#四undo-log-与版本链)
-    - [4.1 两类 undo 的生命周期不同](#41-两类-undo-的生命周期不同)
-    - [4.2 版本链的形成](#42-版本链的形成)
+    - [4.1 Undo Record 到底存什么](#41-undo-record-到底存什么)
+    - [4.2 两类 undo 的生命周期不同](#42-两类-undo-的生命周期不同)
+    - [4.3 版本链的形成](#43-版本链的形成)
   - [五、MVCC：Read View 与可见性判断](#五mvccread-view-与可见性判断)
     - [5.1 Read View 的四个字段](#51-read-view-的四个字段)
     - [5.2 可见性算法](#52-可见性算法)
-    - [5.3 RR 与 RC 的唯一区别](#53-rr-与-rc-的唯一区别)
+    - [5.3 RR 与 RC 的 Read View 创建时机](#53-rr-与-rc-的-read-view-创建时机)
   - [六、隔离级别与读异常](#六隔离级别与读异常)
     - [6.1 三种读异常与隔离级别对照](#61-三种读异常与隔离级别对照)
     - [6.2 为什么 MySQL 默认 RR，生产上却常降 RC](#62-为什么-mysql-默认-rr生产上却常降-rc)
     - [6.3 降到 RC 后，一致性靠什么补](#63-降到-rc-后一致性靠什么补)
   - [七、快照读与当前读](#七快照读与当前读)
+    - [7.1 当前读会不会读到未提交数据](#71-当前读会不会读到未提交数据)
+    - [7.2 先快照读、再当前读、最后普通读](#72-先快照读再当前读最后普通读)
   - [八、行锁、间隙锁与 next-key lock](#八行锁间隙锁与-next-key-lock)
     - [8.1 S 锁与 X 锁](#81-s-锁与-x-锁)
     - [8.2 三种锁形态](#82-三种锁形态)
@@ -78,7 +81,7 @@ COMMIT;
 
 所以 `BEGIN` 的作用从来不是"启用事务"，而是**扩大事务边界**——把多条语句圈进同一个原子单元。
 
-> `autocommit=1` 时执行 `BEGIN` / `START TRANSACTION`，会**隐式关闭** autocommit 直到 `COMMIT` 或 `ROLLBACK`，之后自动恢复。
+> `autocommit=1` 时执行 `BEGIN` / `START TRANSACTION`，会开启一个显式多语句事务，但**不会把会话变量 `@@autocommit` 改成 0**。`COMMIT` / `ROLLBACK` 后，该会话继续按原来的 `autocommit=1` 工作。
 
 ### 2.2 DML 照写 redo 与 undo
 
@@ -91,7 +94,7 @@ COMMIT;
 | binlog | 写（若开启） | 主从复制、时间点恢复 |
 | 行锁 | 加 | 只是 commit 得快，锁持有时间短 |
 
-undo log 本身也存在页里，改 undo 页同样产生 redo（这也是两阶段提交里 commit 阶段那条 redo 的来源，见 [RedoLog §8.2](./RedoLog机制.md#82-两阶段提交2pc)）。
+undo log 本身也存在页里，改 undo 页同样产生 redo；这是“用 redo 保护 undo”的 WAL 设计，和业务行页的 redo 一样都用于崩溃恢复。InnoDB 与 binlog 的提交协调见 [RedoLog §8.2](./RedoLog机制.md#82-两阶段提交2pc)。
 
 **单条语句是原子的**，这点靠 undo 保证。`INSERT ... SELECT` 插 1000 行，第 500 行撞了唯一键，整条语句回滚，不会留下半截数据——没有 undo 做不到。
 
@@ -120,7 +123,7 @@ fsync 是同步等待磁盘持久化的操作，这里的差距通常是数量�
 ### 2.4 autocommit=0 与 DDL 的隐式提交
 
 - **`autocommit = 0` 不等于"没事务"，而是相反**：第一条语句就隐式开启事务，且不自动提交，必须显式 `COMMIT` / `ROLLBACK`。忘了提交就是长事务——undo 堆积、锁不释放、purge 被阻塞。
-- **DDL 不吃这套**：`ALTER TABLE`、`CREATE TABLE`、`TRUNCATE` 等会**隐式提交**当前事务（前后各一次）。MySQL 8.0 的 atomic DDL 保证 DDL 本身原子，但它不能被 `ROLLBACK` 撤销。
+- **多数 DDL 不吃这套**：普通 `ALTER TABLE`、`CREATE TABLE`、`TRUNCATE` 等会**隐式提交**当前事务（通常在执行前提交，成功后再提交 DDL 自身事务）。MySQL 8.0 的 atomic DDL 保证 DDL 本身原子，但它不能被用户 `ROLLBACK` 撤销。`CREATE/DROP TEMPORARY TABLE` 等存在例外，应以官方“隐式提交语句”清单为准。
 
 ## 三、只读事务优化
 
@@ -128,15 +131,15 @@ fsync 是同步等待磁盘持久化的操作，这里的差距通常是数量�
 
 ### 3.1 单条 SELECT 省掉了什么
 
-| 项目 | 读写事务 | 只读事务 |
+| 项目 | 执行了写操作的读写事务 | 只做一致性非锁定读的只读事务 |
 |------|---------|---------|
 | 分配 `trx_id` | 要（全局计数器，高并发下有争抢） | **不分配** |
 | 挂进全局读写事务链表 | 要 | **不挂** |
 | 分配 undo segment | 要 | **不分配** |
 | 写 redo / undo | 写 | **都不写** |
-| 加行锁 | 加 | **不加**（走快照读） |
+| 加行锁 | 写入目标会加 | **不加**（走快照读） |
 
-触发条件：`autocommit=1` + 单条 `SELECT` + 不带 `FOR UPDATE` / `FOR SHARE`；或显式声明 `START TRANSACTION READ ONLY`。
+典型触发条件：`autocommit=1` + 单条 `SELECT` + 不带 `FOR UPDATE` / `FOR SHARE`；或显式声明 `START TRANSACTION READ ONLY`。这里的“省掉什么”是概念化总结，具体内部对象和分配时机会随版本、语句路径而异，不应理解为所有读写事务都在 `BEGIN` 时立刻分配这些资源。
 
 所以它"是事务"，但成本接近于零。核心只留下一样：**Read View**，用来配合 undo 版本链做 MVCC，保证语句执行期间看到的是一个静止快照——哪怕扫全表扫了 10 秒，中途别人改了数据也不会读到。
 
@@ -147,9 +150,9 @@ SELECT ... FOR UPDATE;   -- 排他锁
 SELECT ... FOR SHARE;    -- 共享锁（旧写法 LOCK IN SHARE MODE）
 ```
 
-这些是**当前读**，要加行锁，必须分配 `trx_id`，退化成读写事务。
+这些是**当前读**，要进入锁系统，不再属于“autocommit 单条非锁定 SELECT”的快速路径。显式 `START TRANSACTION READ ONLY` 则是硬约束：不能靠执行锁定读或修改普通 InnoDB 表把它自动“升级”为读写事务；需要写或锁定读时应开启普通事务（临时表有特殊规则）。
 
-而且在 autocommit 下**语句一结束锁就释放了**，拿不到任何互斥效果。想靠它锁住一行再做后续判断，必须包在显式事务里：
+而且在 autocommit 下，即便语句执行期间取得了锁，**语句提交后锁就释放了**，不能保护后续语句。想靠它锁住一行再做后续判断，必须包在显式事务里：
 
 ```sql
 BEGIN;
@@ -161,25 +164,59 @@ COMMIT;                                     -- 到这里才放锁
 
 ## 四、Undo Log 与版本链
 
-Undo Log 记录的是**逻辑上的反向操作**：`INSERT` 的 undo 记主键（回滚时删掉），`UPDATE` / `DELETE` 的 undo 记被改动列的旧值。它同时服务两个用途——**回滚**（原子性）和**MVCC 快照读**（隔离性）。
+Undo Log 记录的是**撤销本次修改、重建前一版本所需的结构化二进制信息**，不是一条反向 SQL，也不一定无条件复制整行。它同时服务两个用途——**回滚**（原子性）和**MVCC 快照读**（隔离性）。
 
-### 4.1 两类 undo 的生命周期不同
+### 4.1 Undo Record 到底存什么
+
+Undo 的具体格式随 MySQL 版本、行格式和操作类型而变，但可以抓住以下语义：
+
+- **insert undo**：保存定位新插入记录并撤销它所需的信息，核心是聚簇索引键。回滚时把该记录删除；插入前的逻辑版本就是“不存在”。
+- **update undo**：保存记录定位信息、被修改列的旧值、修改前的 `DB_TRX_ID`、修改前的 `DB_ROLL_PTR`，以及回滚、二级索引维护和 purge 所需的附加信息。应用一次 update undo，就能从当前版本构造出上一个逻辑版本。
+- **delete undo**：InnoDB 的删除通常先做 **delete-mark**，不是马上物理移除记录；其撤销信息属于 update undo 范畴，用于恢复删除标记和旧版本。等没有 Read View 再需要该记录后，purge 才物理清理索引记录。
+
+例如 `name: Alice -> Bob`，聚簇索引页保存当前的 `Bob`，对应 undo 至少要能表达“旧 `name` 是 `Alice`、旧事务 ID 和旧回滚指针是什么”。下一次又改成 `Carol` 后，逻辑关系是：
+
+```text
+聚簇索引当前记录 Carol
+        │ DB_ROLL_PTR
+        ▼
+undo：应用后还原为 Bob
+        │ 旧 DB_ROLL_PTR
+        ▼
+undo：应用后还原为 Alice
+```
+
+Undo 的磁盘组织可概括为：
+
+```text
+Undo Tablespace
+└── Rollback Segment（回滚段）
+    └── Undo Log / Undo Segment
+        └── Undo Page
+            └── Undo Record
+```
+
+`DB_ROLL_PTR` 是一个编码后的 7 字节回滚指针，可定位到相应回滚段、Undo Page 和页内记录。Undo Page 自身也是 InnoDB 页面；对普通持久表而言，写 undo 页面也受 redo 保护。
+
+### 4.2 两类 undo 的生命周期不同
 
 | 类型 | 用途 | 提交后能否立刻丢弃 |
 |------|------|-----------------|
-| **insert undo** | 只用于回滚 | **可以**。插入的行在提交前对别人不可见，没有"旧版本"需要保留 |
+| **insert undo** | 只用于回滚 | **可以进入清理/复用流程**。插入的行在提交前对别人不可见，没有"旧版本"需要保留；这不等于对应磁盘文件立刻缩小 |
 | **update / delete undo** | 回滚 + MVCC | **不能**。要等 purge 线程确认没有活跃事务的 Read View 还需要这个旧版本 |
 
-这就是长事务卡住 purge 的机制：一个开着不提交的老事务，其 Read View 可能需要任意旧版本，purge 不敢清，undo 表空间持续膨胀。
+这就是长快照事务卡住 purge 的机制：事务长时间持有一个旧 Read View，purge 不敢清理该视图仍可能访问的历史版本，undo 表空间持续膨胀。仅仅执行了 `BEGIN` 但尚未建立一致性快照，不能简单等同于“已经钉住所有旧版本”；长写事务自己的 undo 在事务结束前当然也不能清理。
 
-### 4.2 版本链的形成
+### 4.3 版本链的形成
 
-每行聚簇索引记录带两个隐藏字段（字节布局见[存储结构 §4.2](./InnoDB存储结构与索引.md#42-compact-行格式的字节布局)）：
+每行聚簇索引记录都带两个与 MVCC 直接相关的隐藏字段（字节布局见[存储结构 §4.2](./InnoDB存储结构与索引.md#42-compact-行格式的字节布局)）：
 
 - **`DB_TRX_ID`**（6B）：最后一次修改这行的事务 ID。
 - **`DB_ROLL_PTR`**（7B）：指向该行上一个版本的 undo 记录。
 
-多次修改就串成一条**版本链**，链头在聚簇索引叶子页（最新版本），历史版本在 undo 里：
+若表没有主键或合适的非空唯一索引，InnoDB 还会生成 6 字节的 **`DB_ROW_ID`** 作为聚簇索引键；它用于行定位，不参与 Read View 的可见性判断。
+
+多次修改就串成一条**版本链**，链头在聚簇索引叶子页（当前版本），历史版本由 undo 逐步构造。下图为逻辑示意，不表示每条 undo 都保存完整旧行：
 
 ```
 聚簇索引叶子记录（当前版本）
@@ -216,7 +253,7 @@ Read View 是生成快照那一刻的**活跃事务清单**：
 ```
 ① trx_id == creator_trx_id  → 可见     （自己改的）
 ② trx_id <  min_trx_id      → 可见     （快照前就已提交）
-③ trx_id >= max_trx_id      → 不可见   （快照后才开启的事务）
+③ trx_id >= max_trx_id      → 不可见   （Read View 后才分配到 ID 的事务）
 ④ min_trx_id <= trx_id < max_trx_id：
       trx_id ∈ m_ids  → 不可见         （快照瞬间还活跃，即未提交）
       trx_id ∉ m_ids  → 可见           （快照瞬间已提交）
@@ -224,32 +261,32 @@ Read View 是生成快照那一刻的**活跃事务清单**：
 
 不可见就顺着 `DB_ROLL_PTR` 取上一个版本，重复判断。
 
-情形 ④ 是这套算法的关键：事务 ID 是**开启**时分配的，而提交顺序和开启顺序无关。ID 落在区间内的事务可能已经提交（可见），也可能还在跑（不可见），只看 ID 大小判断不出来，必须查 `m_ids` 这份名单。
+情形 ④ 是这套算法的关键：事务 ID 按分配顺序单调递增，但通常是按需、延迟分配，并不等同于 `BEGIN` 顺序；无论如何，**ID 分配顺序与提交顺序都可能不同**。ID 落在区间内的事务可能已经提交（可见），也可能还在运行（不可见），只看 ID 大小判断不出来，必须查 `m_ids` 这份名单。
 
-### 5.3 RR 与 RC 的唯一区别
+### 5.3 RR 与 RC 的 Read View 创建时机
 
-两者的可见性算法完全一样，差别只在**什么时候生成 Read View**：
+**仅就一致性非锁定读的 MVCC 可见性而言**，两者使用同一套版本判断算法，主要差别是**什么时候生成 Read View**：
 
 | 隔离级别 | 生成时机 |
 |---------|---------|
 | **RC**（读已提交） | **每条**快照读语句都新建一个 |
 | **RR**（可重复读，MySQL 默认） | 事务内**第一次**快照读时建立，之后一直复用到事务结束 |
 
-所以"可重复读"只在**显式事务内**才体现得出来：
+所以“可重复读”主要在**跨多条语句的事务内**体现出来：
 
 ```sql
 -- autocommit 下：两次可能读到不同结果
 SELECT * FROM t WHERE id = 1;   -- Read View A，用完即弃
 SELECT * FROM t WHERE id = 1;   -- Read View B（全新）
 
--- 显式事务内，RR 下必定相同
+-- 显式事务内，若本事务未修改该行，RR 下两次快照读相同
 BEGIN;
 SELECT * FROM t WHERE id = 1;   -- 建立 Read View
 SELECT * FROM t WHERE id = 1;   -- 复用同一个
 COMMIT;
 ```
 
-autocommit 下"一条语句 = 一个事务"，RR 和 RC 的行为看不出区别。
+对于 autocommit 下的**单条普通快照读**，RR 和 RC 都只有一个语句级快照，结果语义通常看不出区别；锁定读和加锁范围仍可能不同。
 
 > `START TRANSACTION WITH CONSISTENT SNAPSHOT` 会在**开启事务时立即**建立 Read View，不等第一条 SELECT。
 
@@ -274,10 +311,10 @@ autocommit 下"一条语句 = 一个事务"，RR 和 RC 的行为看不出区别
 
 关于 RR 下的幻读，要分两种读来看：
 
-- **快照读**：天然没有幻读。Read View 固定，新提交的行 `trx_id >= max_trx_id`，走可见性算法情形 ③，一律不可见。
+- **快照读**：同一个 Read View 下不会看到快照建立后才提交的新行。新版本要么事务 ID 不小于高水位，要么其创建事务仍在 `m_ids` 中，都会判为不可见。
 - **当前读**：靠 **next-key lock** 锁住范围，阻止别的事务往区间里插入。
 
-写"基本不会"而不是"不会"，是因为混用两种读时仍能构造出异常。典型例子：
+写“基本不会”而不是“不会”，是因为混用两种读时仍能构造出结果集变化。典型例子：
 
 ```sql
 -- 事务 A（RR）
@@ -288,7 +325,7 @@ UPDATE t SET name = 'y' WHERE id = 5; -- 当前读，改到了这行（影响 1 
 SELECT * FROM t WHERE id = 5;        -- 这行突然可见了 —— 幻读
 ```
 
-原因是 `UPDATE` 走当前读，改完把该行的 `trx_id` 置成了事务 A 自己的 ID，于是走可见性算法情形 ①，本事务可见。所以 RR 的幻读防护并不彻底，它防的是"当前读之后别人再插入"，防不了"快照读之后自己再当前读"。
+原因是 `UPDATE` 基于当前版本找到新行，改完把该行的 `trx_id` 置成了事务 A 自己的 ID，于是走可见性算法情形 ①，本事务可见。这个案例常被称为 RR 下“自己造成的幻读”，严格说它混合了快照读、当前读和本事务写入，并不是另一个事务绕过 next-key lock 插入。
 
 > SERIALIZABLE 的隐式加锁只在 `autocommit = 0` 时生效。`autocommit = 1` 下的单条 `SELECT` 自成一个只读事务，不加锁也能满足串行化语义，走的还是[只读事务优化](#三只读事务优化)那条路径。
 
@@ -304,7 +341,7 @@ SELECT * FROM t WHERE id = 5;        -- 这行突然可见了 —— 幻读
 
 代价就是 §6.1 表格里那两栏——不可重复读和幻读都放开了。
 
-**硬性前提：`binlog_format` 必须是 ROW。** RC + STATEMENT 是禁止组合，MySQL 直接报错：
+**硬性前提：不能使用纯 STATEMENT 格式记录 InnoDB 的 RC 事务。** 推荐明确配置 `binlog_format=ROW`；若使用 `MIXED`，这类事务会自动切换为 row-based。RC + STATEMENT 会报错：
 
 ```
 ERROR 1665 (HY000): Cannot execute statement: impossible to write to binary log
@@ -333,7 +370,7 @@ UPDATE item SET stock = stock - 1 WHERE id = 1 AND stock >= 1;
 -- 检查 affected_rows，0 就是库存不足
 ```
 
-`UPDATE` / `DELETE` 是当前读，读的是最新版本，天然不受隔离级别影响。这一条能覆盖大部分场景。
+`UPDATE` / `DELETE` 要基于当前版本加锁和修改，不会沿用事务早先的 Read View；但 RC 与 RR 的扫描加锁范围、未命中锁释放等行为仍有差异。这一条能覆盖大部分场景。
 
 **② 需要跨语句一致读 → 显式加锁。** RC 下 `FOR UPDATE` 的行锁一样持有到提交，重复读就有了：
 
@@ -385,11 +422,68 @@ InnoDB 里的读分两类，走完全不同的路径：
 | | 快照读（一致性非锁定读） | 当前读（锁定读） |
 |---|---|---|
 | **语句** | 普通 `SELECT` | `SELECT ... FOR UPDATE` / `FOR SHARE`、`INSERT`、`UPDATE`、`DELETE` |
-| **看到什么** | Read View 对应的历史版本 | **最新已提交版本** |
+| **看到什么** | Read View 判定可见的版本 | 成功取得所需锁后可操作的**当前版本**；不会脏读其他事务的未提交值 |
 | **加锁** | 不加 | 加行锁（+ RR 下的间隙锁） |
-| **靠什么** | MVCC 版本链 | 锁 |
+| **靠什么** | Read View + undo 版本链 | 当前版本访问 + 锁 |
 
-关键点：**所有写操作都隐含一次当前读**。`UPDATE t SET a = a + 1 WHERE id = 1` 必须先读到最新值才能加 1——如果读的是快照，就会基于过期数据计算，造成丢失更新。
+关键点：**所有写操作都要基于当前版本定位、加锁和修改**。`UPDATE t SET a = a + 1 WHERE id = 1` 不能沿用本事务早先 Read View 里的旧值来计算。
+
+### 7.1 当前读会不会读到未提交数据
+
+RC 和 RR 下都不会读到**其他事务**未提交的数据。假设事务 A 已经把 `balance` 从 100 改为 200、持有该记录的 X 锁但尚未结束，事务 B 执行：
+
+```sql
+SELECT balance FROM account WHERE id = 1 FOR UPDATE;
+```
+
+B 也要申请冲突的锁，因此进入 **InnoDB 行锁等待（lock wait）**，而不是绕过锁读到未提交的 200：
+
+```text
+A 持有记录 X 锁
+        │
+B 申请冲突的 X 锁 → 等待
+        ├── A COMMIT   → B 获锁，读到已提交的 200
+        └── A ROLLBACK → B 获锁，读到回滚后的 100
+```
+
+因此“当前读读最新数据”更严谨的说法是：**它试图读取并锁定当前版本；若当前版本受其他未提交事务的冲突锁保护，就等待其提交或回滚，然后基于那时可操作的版本继续执行。** 它不是 dirty read，也不保证值固定在 SQL 刚开始的时刻。
+
+例外不是脏读：事务始终能看到**自己的未提交修改**。另外 `NOWAIT` 可以拿不到锁就立即报错，`SKIP LOCKED` 可以跳过被锁记录。
+
+锁等待的常见结局：
+
+- 超过 `innodb_lock_wait_timeout`，报 `ERROR 1205`。默认只回滚发生超时的语句，不自动回滚整个事务（`innodb_rollback_on_timeout` 会影响此行为），应用通常应显式回滚或重试整个业务事务。
+- 形成等待环时，InnoDB 的死锁检测通常选择一个事务回滚，报 `ERROR 1213`。
+
+### 7.2 先快照读、再当前读、最后普通读
+
+假设初值为 100，事务 B 第一次普通 `SELECT` 已建立快照；随后事务 A 把值改成 200 并提交。
+
+**RR，中间只是锁定读：**
+
+```sql
+BEGIN;
+SELECT balance FROM account WHERE id = 1;             -- ① 快照读：100
+-- A 将其更新为 200 并提交
+SELECT balance FROM account WHERE id = 1 FOR UPDATE;  -- ② 当前读：200
+SELECT balance FROM account WHERE id = 1;             -- ③ 快照读：100
+```
+
+结果可以是 `100 -> 200 -> 100`。第 ② 步只是读到并锁住当前版本，**不会刷新第 ① 步的 Read View，也没有产生本事务的新行版本**；第 ③ 步继续使用原 Read View。
+
+**RR，中间实际执行 UPDATE：**
+
+```sql
+BEGIN;
+SELECT balance FROM account WHERE id = 1;              -- ① 100
+-- A 将其更新为 200 并提交
+UPDATE account SET balance = 300 WHERE id = 1;         -- ② 基于当前行修改
+SELECT balance FROM account WHERE id = 1;              -- ③ 300
+```
+
+第 ③ 步能看到 300，因为它是当前事务自己的未提交版本。这不是原 Read View 被刷新，而是“读己之写”的可见性规则。若写法是 `SET balance = balance + 10`，则会基于当前的 200 算出 210，而不是基于旧快照的 100 算出 110。
+
+**RC：** 每条普通 `SELECT` 都创建新 Read View，因此最后一次通常读到 200；它读到的是**该语句新快照下的最新可见已提交版本**，并不是在复用当前读的结果。对同一行而言，前面的 `FOR UPDATE` 通常持锁到事务结束，也会阻止别人随后再修改它。
 
 这也解释了一个常见困惑：
 
@@ -397,12 +491,12 @@ InnoDB 里的读分两类，走完全不同的路径：
 BEGIN;
 SELECT balance FROM account WHERE id = 1;  -- 快照读，读到 100（旧版本）
 -- 别的事务已把 balance 改成 50 并提交
-UPDATE account SET balance = balance - 10 WHERE id = 1;  -- 当前读，基于 50 → 40
+UPDATE account SET balance = balance - 10 WHERE id = 1;  -- 基于当前的 50 → 40
 SELECT balance FROM account WHERE id = 1;  -- 40，不是 90
 COMMIT;
 ```
 
-同一事务内两条 SELECT 结果不一致，但这不违反 RR——中间那条 `UPDATE` 是当前读，它把行的 `trx_id` 改成了本事务 ID，后续快照读按情形 ① 判定可见。
+同一事务内两条 SELECT 结果不一致，但这不违反 RR——中间那条 `UPDATE` 基于当前版本完成修改，把行的 `trx_id` 改成了本事务 ID，后续快照读按情形 ① 判定可见。
 
 **工程含义**：读出来的值不能直接用于写回。要么用 `SET col = col - 10` 让数据库自己算，要么 `SELECT ... FOR UPDATE` 把读也变成当前读，要么带版本号做乐观锁（`WHERE version = ?`）。
 
@@ -412,7 +506,7 @@ InnoDB 的行锁**加在索引上**，不是加在数据行上。这条决定了
 
 - 走**唯一索引等值**查询：只锁命中的那条记录。
 - 走**普通索引**：锁住所有命中记录，RR 下还锁前后间隙。
-- **没有索引可用**：退化成扫全表，**给扫过的每一行都加锁**——效果接近锁表。这是"没索引的 UPDATE 把表锁死"的真正原因，不是 InnoDB 升级成了表锁。
+- **没有索引可用**：退化成扫全表，锁定读或 DML 会在扫描期间对访问到的索引记录加锁；RR 下大量锁通常持有到事务结束，效果可能接近锁表。RC 下不匹配记录的锁可以在语句执行中或语句结束前后释放，因此不能一概说“全表所有行都锁到提交”。这不是 InnoDB 自动升级成了表锁。
 
 讨论锁的时候有两个正交的维度，混在一起就说不清了：
 
@@ -460,7 +554,7 @@ UPDATE / DELETE ...
 INSERT INTO t VALUES (7,7,7);
 ```
 
-`INSERT` 有个坑值得单独记：**撞唯一键时会对已存在的那行加 S 锁**（RR 下是 S next-key）。这是 `INSERT ... ON DUPLICATE KEY UPDATE`、`INSERT IGNORE`、`REPLACE` 并发死锁的主要来源——先拿 S，冲突处理时又要升级成 X，正是下面 §8.5 那个升级死锁模式。
+`INSERT` 有个坑值得单独记：普通 `INSERT` 发生重复键错误时，会对冲突的唯一索引记录申请 S 锁，多个会话可能因此出现死锁。不要把所有扩展写法都概括成“先 S 后升级 X”：`INSERT ... ON DUPLICATE KEY UPDATE` 对需要更新的冲突行申请 X 锁，`REPLACE` 也需要足以删除/替换冲突行的排他锁；`INSERT IGNORE` 则与普通重复键处理路径更接近。具体锁还取决于冲突发生在主键还是唯一二级索引。
 
 > 另有一套与 InnoDB 行锁完全独立的表级锁：server 层的元数据锁 MDL，见[§九](#九元数据锁mdl)。
 
@@ -581,7 +675,7 @@ UPDATE t SET d=d+1 WHERE id=1;         -- 等 B 的 S
                                        UPDATE t SET d=d+1 WHERE id=1;         -- 等 A 的 S → 死锁
 ```
 
-"先 `FOR SHARE` 查一下，再 `UPDATE`"在并发下必死锁。**打算改就直接 `FOR UPDATE`**，别走 S→X 升级。
+“先 `FOR SHARE` 查一下，再 `UPDATE`”在多个并发事务都走 S→X 升级时**很容易死锁**。**打算改就直接 `FOR UPDATE`**，别走 S→X 升级。
 
 **覆盖索引下有个不对称**：
 
@@ -766,10 +860,10 @@ MySQL 原生支持 XA（`XA START` / `END` / `PREPARE` / `COMMIT` / `ROLLBACK`�
 
 | 影响 | 机制 |
 |------|------|
-| **undo 表空间膨胀** | 它的 Read View 可能需要任意旧版本，purge 不敢清理 update/delete undo |
+| **undo 表空间膨胀** | 长时间持有旧 Read View 会阻止 purge 清理其仍可能访问的 update undo；长写事务自身的 undo 也要保留到事务结束 |
 | **行锁长期不放** | 锁到事务结束才释放，其他事务排队等锁直至超时（`innodb_lock_wait_timeout`，默认 50s） |
 | **MDL 阻塞 DDL** | 见 §九，还会连带堵住后续所有普通查询 |
-| **redo 无法推进 checkpoint** | 影响 redo 空间回收，见 [RedoLog §四](./RedoLog机制.md#四lsn-与-checkpoint) |
+| **恢复与复制压力增大** | 长事务产生大量修改时会积累大量 undo/redo、延长回滚和崩溃恢复；但“事务未提交”本身不会像旧 Read View 卡 purge 那样直接钉住 redo checkpoint |
 
 排查手段：
 
@@ -783,7 +877,7 @@ WHERE TIMESTAMPDIFF(SECOND, trx_started, NOW()) > 60
 ORDER BY trx_started;
 ```
 
-- `SHOW ENGINE INNODB STATUS` 的 **History list length** 反映待 purge 的 undo 数量，持续增长说明 purge 跟不上或被长事务卡住。
+- `SHOW ENGINE INNODB STATUS` 的 **History list length** 是历史列表中待 purge 的已提交事务 undo log 数量指标，不等于字节数或行数；持续增长通常说明 purge 跟不上，或被旧 Read View 卡住。
 - `performance_schema.data_locks` / `data_lock_waits`（8.0）查看具体的持锁与等锁关系。
 
 预防：
