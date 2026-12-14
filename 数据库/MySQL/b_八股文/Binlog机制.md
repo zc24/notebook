@@ -88,6 +88,7 @@ FE 62 69 6E       -- 0xFE + "bin"
 ```
 
 `FORMAT_DESCRIPTION_EVENT`（简称 FDE）值得单独一提：**下文的 19 字节公共头长度和校验和算法都是由它声明的**，解析工具必须先读它才能正确切分后续 Event。
+`GTID` 是 `Global Transaction Identifier`（全局事务标识符），用于在 MySQL 主从复制中唯一标识一个已提交事务。
 
 ### 2.2 Event 结构
 
